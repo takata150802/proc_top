@@ -6,30 +6,50 @@
 
 namespace fs = std::filesystem;
 
+// CPUサンプル情報
 struct Sample {
-    unsigned long long total_jiffies = 0; // sum of all CPU modes
+    unsigned long long total_jiffies = 0; // 全CPUモードの合計jiffies
     std::unordered_map<pid_t, unsigned long long> proc_jiffies; // pid -> (utime+stime)
 };
 
+// I/Oサンプル情報
+struct IOSample {
+    std::unordered_map<pid_t, std::pair<unsigned long long, unsigned long long>> proc_io; // pid -> (read, write)
+};
+
+// プロセスID一覧を取得
+static std::vector<pid_t> list_pids() {
+    std::vector<pid_t> pids;
+    for (const auto& entry : fs::directory_iterator("/proc")) {
+        if (!entry.is_directory()) continue;
+        const std::string& name = entry.path().filename().string();
+        if (!std::all_of(name.begin(), name.end(), ::isdigit)) continue;
+        try {
+            long long v = std::stoll(name);
+            if (v > 0) pids.push_back(static_cast<pid_t>(v));
+        } catch (...) {}
+    }
+    return pids;
+}
+
+// /proc/statから全CPUのjiffies合計を取得
 static bool read_first_cpu_line_sum(const std::string& path, unsigned long long& sum) {
     std::ifstream fin(path);
     if (!fin) return false;
-    std::string cpu;
-    unsigned long long v = 0, s = 0;
     std::string line;
     if (!std::getline(fin, line)) return false;
     std::istringstream iss(line);
-    iss >> cpu; // "cpu"
+    std::string cpu;
+    iss >> cpu;
     if (cpu.rfind("cpu", 0) != 0) return false;
     sum = 0;
     unsigned long long x;
-    while (iss >> x) sum += x; // user nice system idle iowait irq softirq steal guest guest_nice (guest* included or not depends on kernel)
+    while (iss >> x) sum += x;
     return true;
 }
 
+// /proc/[pid]/statからutime+stimeを取得
 static bool read_proc_stat_jiffies(pid_t pid, unsigned long long& j) {
-    // /proc/[pid]/stat: field 14 (utime), 15 (stime)
-    // But comm field (2nd) may contain spaces inside parentheses; parse carefully.
     std::string path = "/proc/" + std::to_string(pid) + "/stat";
     std::ifstream fin(path);
     if (!fin) return false;
@@ -37,16 +57,13 @@ static bool read_proc_stat_jiffies(pid_t pid, unsigned long long& j) {
     std::getline(fin, content);
     if (content.empty()) return false;
 
-    // Find the last ')' that closes comm, then split remaining by spaces
     size_t l = content.find('(');
     size_t r = content.rfind(')');
     if (l == std::string::npos || r == std::string::npos || r <= l) return false;
 
-    std::string before = content.substr(0, l);   // pid
-    std::string comm   = content.substr(l+1, r-l-1);
-    std::string after  = content.substr(r+2);    // skip ") "
+    std::string before = content.substr(0, l);
+    std::string after  = content.substr(r+2);
 
-    // Now split 'before' and 'after'
     std::vector<std::string> fields;
     {
         std::istringstream iss(before);
@@ -58,26 +75,18 @@ static bool read_proc_stat_jiffies(pid_t pid, unsigned long long& j) {
         std::string tok;
         while (iss >> tok) fields.push_back(tok);
     }
-    // Fields indexing: see proc(5). After recomposition, index 0 is pid, 1 is state, ...
-    // utime is field #14 in original (1-based), which here becomes:
-    // We had: [pid] [state] [ppid] ... counting must align.
-    // To avoid off-by-one mistakes, locate by original positions:
-    // Original order: (1)pid (2)comm (3)state (4)ppid (5)pgrp (6)session (7)tty_nr (8)tpgid
-    // (9)flags (10)minflt (11)cminflt (12)majflt (13)cmajflt (14)utime (15)stime ...
-    // In our 'fields' vector, comm is not present; we have everything except comm.
-    // So utime sits at index = 14-1-1 = 12 (0-based), stime at 15-1-1 = 13.
     if (fields.size() <= 13) return false;
-    unsigned long long utime = 0, stime = 0;
     try {
-        utime = std::stoull(fields[12]);
-        stime = std::stoull(fields[13]);
+        unsigned long long utime = std::stoull(fields[12]);
+        unsigned long long stime = std::stoull(fields[13]);
+        j = utime + stime;
     } catch (...) { return false; }
-    j = utime + stime;
     return true;
 }
 
+// プロセス名を取得
 static std::string read_proc_name(pid_t pid) {
-    // Prefer /proc/[pid]/comm, fallback to cmdline or stat comm
+    // /proc/[pid]/comm優先
     {
         std::ifstream fin("/proc/" + std::to_string(pid) + "/comm");
         if (fin) {
@@ -86,6 +95,7 @@ static std::string read_proc_name(pid_t pid) {
             if (!name.empty()) return name;
         }
     }
+    // /proc/[pid]/cmdline
     {
         std::ifstream fin("/proc/" + std::to_string(pid) + "/cmdline");
         if (fin) {
@@ -94,7 +104,7 @@ static std::string read_proc_name(pid_t pid) {
             if (!cmd.empty()) return cmd;
         }
     }
-    // Last resort: parse from /proc/[pid]/stat
+    // /proc/[pid]/statから取得
     std::ifstream fin("/proc/" + std::to_string(pid) + "/stat");
     if (fin) {
         std::string s; std::getline(fin, s);
@@ -105,6 +115,7 @@ static std::string read_proc_name(pid_t pid) {
     return std::string{};
 }
 
+// /proc/[pid]/statusからVmRSS(kB)を取得
 static bool read_proc_rss_kb(pid_t pid, unsigned long long& rss_kb) {
     std::ifstream fin("/proc/" + std::to_string(pid) + "/status");
     if (!fin) return false;
@@ -114,17 +125,16 @@ static bool read_proc_rss_kb(pid_t pid, unsigned long long& rss_kb) {
             std::istringstream iss(line);
             std::string key, unit;
             unsigned long long val;
-            iss >> key >> val >> unit; // e.g., "VmRSS:  123456 kB"
+            iss >> key >> val >> unit;
             rss_kb = val;
             return true;
         }
     }
-    // If VmRSS absent (e.g., kernel threads), treat as 0
     rss_kb = 0;
     return true;
 }
 
-// ディスクI/Oバイト数取得
+// /proc/[pid]/ioからread_bytes, write_bytesを取得
 static bool read_proc_io_bytes(pid_t pid, unsigned long long& read_bytes, unsigned long long& write_bytes) {
     std::ifstream fin("/proc/" + std::to_string(pid) + "/io");
     if (!fin) return false;
@@ -143,12 +153,7 @@ static bool read_proc_io_bytes(pid_t pid, unsigned long long& read_bytes, unsign
     return true;
 }
 
-// I/Oサンプル
-struct IOSample {
-    std::unordered_map<pid_t, std::pair<unsigned long long, unsigned long long>> proc_io; // pid -> (read, write)
-};
-static std::vector<pid_t> list_pids();
-
+// I/Oサンプルを取得
 static IOSample take_io_sample() {
     IOSample s;
     for (pid_t pid : list_pids()) {
@@ -160,20 +165,7 @@ static IOSample take_io_sample() {
     return s;
 }
 
-static std::vector<pid_t> list_pids() {
-    std::vector<pid_t> pids;
-    for (const auto& entry : fs::directory_iterator("/proc")) {
-        if (!entry.is_directory()) continue;
-        const std::string name = entry.path().filename().string();
-        if (!std::all_of(name.begin(), name.end(), ::isdigit)) continue;
-        try {
-            long long v = std::stoll(name);
-            if (v > 0) pids.push_back(static_cast<pid_t>(v));
-        } catch (...) {}
-    }
-    return pids;
-}
-
+// CPUサンプルを取得
 static Sample take_sample() {
     Sample s;
     if (!read_first_cpu_line_sum("/proc/stat", s.total_jiffies)) {
@@ -188,41 +180,38 @@ static Sample take_sample() {
     return s;
 }
 
+// メイン処理
 int main() {
     try {
-        // 1st sample
+        constexpr int sample_interval_ms = 1000;
+
+        // CPU・メモリサンプリング
         Sample s1 = take_sample();
-
-        // wait a moment (1s is通常)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
-        // 2nd sample
+        std::this_thread::sleep_for(std::chrono::milliseconds(sample_interval_ms));
         Sample s2 = take_sample();
 
         const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         const double total_delta = static_cast<double>(s2.total_jiffies - s1.total_jiffies);
         if (total_delta <= 0) {
-            std::cerr << "Non-positive total jiffies delta. Try increasing the sampling interval.\n";
+            std::cerr << "全体jiffies差分が0以下です。サンプリング間隔を長くしてください。\n";
             return 1;
         }
 
-        // Track max CPU% and max RSS
         struct CpuBest { pid_t pid = -1; std::string name; double cpu_percent = -1.0; } bestCpu;
         struct MemBest { pid_t pid = -1; std::string name; unsigned long long rss_kb = 0; } bestMem;
 
-        // Build union of pids seen at t2 (current) to compute CPU%; memory will use current snapshot
+        // 2回目サンプル時点のプロセスでループ
         for (const auto& [pid, j2] : s2.proc_jiffies) {
             auto it = s1.proc_jiffies.find(pid);
-            if (it == s1.proc_jiffies.end()) continue; // process appeared after t1; skip (no delta)
+            if (it == s1.proc_jiffies.end()) continue;
             unsigned long long j1 = it->second;
-            if (j2 < j1) continue; // wrapped or reset
+            if (j2 < j1) continue;
             double proc_delta = static_cast<double>(j2 - j1);
-            double cpu_pct = (proc_delta / total_delta) * 100.0 * std::max<long>(1, ncpu); // like top (can exceed 100 on multi-core)
+            double cpu_pct = (proc_delta / total_delta) * 100.0 * std::max<long>(1, ncpu);
 
-            // read name and rss now
             std::string name = read_proc_name(pid);
             unsigned long long rss_kb = 0;
-            read_proc_rss_kb(pid, rss_kb);
+            if (!read_proc_rss_kb(pid, rss_kb)) continue;
 
             if (cpu_pct > bestCpu.cpu_percent) {
                 bestCpu = { pid, name, cpu_pct };
@@ -232,7 +221,7 @@ int main() {
             }
         }
 
-        // It is possible that no process had delta (e.g., extremely idle), fallback: evaluate memory over current pids
+        // メモリ最大プロセスが見つからなかった場合、全プロセスで再検索
         if (bestMem.pid == -1) {
             for (pid_t pid : list_pids()) {
                 unsigned long long rss_kb = 0;
@@ -245,9 +234,9 @@ int main() {
             }
         }
 
-        // I/Oサンプリング
+        // ディスクI/Oサンプリング
         IOSample io1 = take_io_sample();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(sample_interval_ms));
         IOSample io2 = take_io_sample();
 
         struct IOBest { pid_t pid = -1; std::string name; unsigned long long delta = 0; } bestIO;
@@ -257,7 +246,7 @@ int main() {
             if (it == io1.proc_io.end()) continue;
             unsigned long long r1 = it->second.first, w1 = it->second.second;
             unsigned long long r2 = io2val.first, w2 = io2val.second;
-            unsigned long long delta = (r2 - r1) + (w2 - w1);
+            unsigned long long delta = (r2 > r1 ? r2 - r1 : 0) + (w2 > w1 ? w2 - w1 : 0);
             if (delta > bestIO.delta) {
                 bestIO = { pid, read_proc_name(pid), delta };
             }
@@ -268,42 +257,46 @@ int main() {
         std::cout.setf(std::ios::fixed);
         std::cout << std::setprecision(2);
 
+        // 最大CPUプロセス出力
         if (bestCpu.pid != -1) {
             std::cout << "[Max CPU] PID=" << bestCpu.pid
                       << " NAME=\"" << bestCpu.name << "\""
                       << " CPU%=" << bestCpu.cpu_percent
-                      << " (sample=1s, " << std::max<long>(1, sysconf(_SC_NPROCESSORS_ONLN)) << " cores basis)\n";
+                      << " (sample=1s, " << std::max<long>(1, ncpu) << " cores basis)\n";
         } else {
-            std::cout << "[Max CPU] No process delta observed. Try a longer sampling interval.\n";
+            std::cout << "[Max CPU] プロセスの差分が観測されませんでした。サンプリング間隔を長くしてください。\n";
         }
 
+        // 最大メモリプロセス出力
         if (bestMem.pid != -1) {
             std::cout << "[Max RSS] PID=" << bestMem.pid
                       << " NAME=\"" << bestMem.name << "\""
                       << " RSS=" << kb_to_mib(bestMem.rss_kb) << " MiB\n";
         } else {
-            std::cout << "[Max RSS] Could not determine VmRSS.\n";
+            std::cout << "[Max RSS] VmRSSの取得に失敗しました。\n";
         }
 
+        // 最大ディスクI/Oプロセス出力
         if (bestIO.pid != -1) {
             std::cout << "[Max IO] PID=" << bestIO.pid
                       << " NAME=\"" << bestIO.name << "\""
                       << " IO=" << bestIO.delta / 1024.0 << " KiB/s\n";
         } else {
-            std::cout << "[Max IO] Could not determine IO activity.\n";
+            std::cout << "[Max IO] I/Oアクティビティの取得に失敗しました。\n";
         }
 
-        // nethogsコマンドを呼び出す
+        // nethogsコマンドの呼び出し
         std::cout << "\n[NetHogs output]\n";
-        if (std::system("which nethogs > /dev/null 2>&1") == 0) {
-            int ret = system("nethogs -t -d 1 -c 2");
-        } else {
-            std::cerr << "Error: 'nethogs' command not found. Please ensure it is installed and in PATH.\n";
+        int ret = std::system("nethogs -t -d 1 -c 2");
+        if (ret == -1) {
+          std::cerr << "nethogs(1)コマンドの起動に失敗しました。" << std::endl;
+        } else if (WIFEXITED(ret) && WEXITSTATUS(ret) != 0) {
+          std::cerr << "nethogs(1)コマンドがエラー終了しました。" << std::endl;
         }
 
         return 0;
     } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+        std::cerr << "エラー: " << e.what() << "\n";
     }
     return 1;
 }
