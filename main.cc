@@ -293,6 +293,13 @@ int main() {
             std::cout << "[Max IO] Could not determine IO activity.\n";
         }
 
+        // nethogsコマンドを呼び出す
+        std::cout << "\n[NetHogs output]\n";
+        if (std::system("which nethogs > /dev/null 2>&1") == 0) {
+            int ret = system("nethogs -t -d 1 -c 2");
+        } else {
+            std::cerr << "Error: 'nethogs' command not found. Please ensure it is installed and in PATH.\n";
+        }
 
         return 0;
     } catch (const std::exception& e) {
