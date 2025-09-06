@@ -124,6 +124,42 @@ static bool read_proc_rss_kb(pid_t pid, unsigned long long& rss_kb) {
     return true;
 }
 
+// ディスクI/Oバイト数取得
+static bool read_proc_io_bytes(pid_t pid, unsigned long long& read_bytes, unsigned long long& write_bytes) {
+    std::ifstream fin("/proc/" + std::to_string(pid) + "/io");
+    if (!fin) return false;
+    std::string line;
+    read_bytes = write_bytes = 0;
+    while (std::getline(fin, line)) {
+        if (line.rfind("read_bytes:", 0) == 0) {
+            std::istringstream iss(line);
+            std::string key; iss >> key >> read_bytes;
+        }
+        if (line.rfind("write_bytes:", 0) == 0) {
+            std::istringstream iss(line);
+            std::string key; iss >> key >> write_bytes;
+        }
+    }
+    return true;
+}
+
+// I/Oサンプル
+struct IOSample {
+    std::unordered_map<pid_t, std::pair<unsigned long long, unsigned long long>> proc_io; // pid -> (read, write)
+};
+static std::vector<pid_t> list_pids();
+
+static IOSample take_io_sample() {
+    IOSample s;
+    for (pid_t pid : list_pids()) {
+        unsigned long long r = 0, w = 0;
+        if (read_proc_io_bytes(pid, r, w)) {
+            s.proc_io[pid] = {r, w};
+        }
+    }
+    return s;
+}
+
 static std::vector<pid_t> list_pids() {
     std::vector<pid_t> pids;
     for (const auto& entry : fs::directory_iterator("/proc")) {
@@ -209,6 +245,24 @@ int main() {
             }
         }
 
+        // I/Oサンプリング
+        IOSample io1 = take_io_sample();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        IOSample io2 = take_io_sample();
+
+        struct IOBest { pid_t pid = -1; std::string name; unsigned long long delta = 0; } bestIO;
+
+        for (const auto& [pid, io2val] : io2.proc_io) {
+            auto it = io1.proc_io.find(pid);
+            if (it == io1.proc_io.end()) continue;
+            unsigned long long r1 = it->second.first, w1 = it->second.second;
+            unsigned long long r2 = io2val.first, w2 = io2val.second;
+            unsigned long long delta = (r2 - r1) + (w2 - w1);
+            if (delta > bestIO.delta) {
+                bestIO = { pid, read_proc_name(pid), delta };
+            }
+        }
+
         auto kb_to_mib = [](unsigned long long kb){ return static_cast<double>(kb) / 1024.0; };
 
         std::cout.setf(std::ios::fixed);
@@ -231,10 +285,18 @@ int main() {
             std::cout << "[Max RSS] Could not determine VmRSS.\n";
         }
 
+        if (bestIO.pid != -1) {
+            std::cout << "[Max IO] PID=" << bestIO.pid
+                      << " NAME=\"" << bestIO.name << "\""
+                      << " IO=" << bestIO.delta / 1024.0 << " KiB/s\n";
+        } else {
+            std::cout << "[Max IO] Could not determine IO activity.\n";
+        }
+
+
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
-        return 1;
     }
+    return 1;
 }
-
